@@ -122,7 +122,7 @@ OCI_CONFIG = {
     "tenancy": TENANCY,
     "fingerprint": env("OCI_FINGERPRINT", required=True).lower(),
     "key_content": normalize_pem(env("OCI_PRIVATE_KEY", required=True)),
-    "region": env("OCI_REGION", "ap-mumbai-1"),
+    "region": env("OCI_REGION", required=True),
 }
 if env("OCI_KEY_PASSPHRASE"):
     OCI_CONFIG["pass_phrase"] = env("OCI_KEY_PASSPHRASE")
