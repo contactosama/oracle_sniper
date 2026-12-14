@@ -12,6 +12,7 @@ it logs goes through redact(), and the sensitive details are sent only by email.
 All configuration comes from environment variables (see README.md).
 """
 
+import hashlib
 import os
 import re
 import smtplib
@@ -94,12 +95,33 @@ def parse_shapes(raw):
     return shapes
 
 
+def normalize_pem(raw):
+    """Repair a private key that got mangled when pasted into a GitHub secret.
+
+    Handles: surrounding quotes, literal '\\n' text, CRLF line endings, and keys
+    whose line breaks were replaced by spaces or removed entirely.
+    """
+    key = raw.strip().strip('"').strip("'")
+    key = key.replace("\\r\\n", "\n").replace("\\n", "\n")
+    key = key.replace("\r\n", "\n").replace("\r", "\n")
+    m = re.search(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", key, re.S)
+    if not m:
+        return key
+    label, body = m.group(1), m.group(2)
+    if "Proc-Type" in body or "DEK-Info" in body:
+        # Legacy encrypted PEM has header lines; just return the cleaned text.
+        return key.strip() + "\n"
+    b64 = re.sub(r"\s+", "", body)
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
+
+
 TENANCY = env("OCI_TENANCY_OCID", required=True)
 OCI_CONFIG = {
     "user": env("OCI_USER_OCID", required=True),
     "tenancy": TENANCY,
-    "fingerprint": env("OCI_FINGERPRINT", required=True),
-    "key_content": env("OCI_PRIVATE_KEY", required=True),
+    "fingerprint": env("OCI_FINGERPRINT", required=True).lower(),
+    "key_content": normalize_pem(env("OCI_PRIVATE_KEY", required=True)),
     "region": env("OCI_REGION", "ap-mumbai-1"),
 }
 if env("OCI_KEY_PASSPHRASE"):
@@ -137,6 +159,51 @@ SMTP_PASS = env("SMTP_PASS")
 EMAIL_TO = env("EMAIL_TO", SMTP_USER)
 
 NO_RETRY = oci.retry.NoneRetryStrategy()
+
+# --------------------------------------------------------------------------- #
+# Credential preflight (prints only pass/fail, never values)
+# --------------------------------------------------------------------------- #
+
+
+def preflight():
+    """Catch the usual causes of HTTP 401 before talking to Oracle."""
+    from cryptography.hazmat.primitives import serialization
+
+    if not OCI_CONFIG["user"].startswith("ocid1.user."):
+        fail("OCI_USER_OCID must start with 'ocid1.user.' (wrong value or swapped with another secret).")
+    if not OCI_CONFIG["tenancy"].startswith("ocid1.tenancy."):
+        fail("OCI_TENANCY_OCID must start with 'ocid1.tenancy.' (wrong value or swapped with another secret).")
+
+    pw = OCI_CONFIG.get("pass_phrase")
+    try:
+        key = serialization.load_pem_private_key(
+            OCI_CONFIG["key_content"].encode(),
+            password=pw.encode() if pw else None,
+        )
+    except TypeError:
+        fail("Private key passphrase mismatch: the key is encrypted but OCI_KEY_PASSPHRASE is empty, "
+             "or the key is not encrypted but a passphrase was set.")
+    except Exception:
+        fail("OCI_PRIVATE_KEY could not be parsed. Re-paste the full .pem file including the "
+             "BEGIN/END lines, or check OCI_KEY_PASSPHRASE.")
+
+    der = key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    digest = hashlib.md5(der, usedforsecurity=False).hexdigest()
+    computed = ":".join(digest[i:i + 2] for i in range(0, 32, 2))
+
+    if computed != OCI_CONFIG["fingerprint"]:
+        log("WARNING: OCI_FINGERPRINT does not match the private key. Using the fingerprint "
+            "computed from the key. If you still get a 401, this key's public half is not "
+            "uploaded under the user's API keys in the OCI console.")
+        OCI_CONFIG["fingerprint"] = computed
+    else:
+        log("Credential check: key parses and fingerprint matches.")
+
+    log(f"Region: {OCI_CONFIG['region']}")
+
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -273,9 +340,24 @@ def wait_until_running(compute, instance_id, timeout=600):
 
 
 def run():
+    preflight()
+
     identity = oci.identity.IdentityClient(OCI_CONFIG)
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
+
+    # Cheap auth test first: fails fast with a clear message if the user/key pair is rejected.
+    try:
+        identity.get_user(OCI_CONFIG["user"])
+        log("Authentication OK.")
+    except oci.exceptions.ServiceError as err:
+        if err.status == 401:
+            fail("Oracle rejected the signature (401). The key, fingerprint and user OCID don't "
+                 "form a registered set: confirm this key's public half is listed under "
+                 "Profile > User settings > API keys for the user whose OCID you set, "
+                 "and that OCI_TENANCY_OCID is the tenancy shown in that same config snippet.")
+        # 404/403 here can just mean the user can't read itself; carry on and let real calls decide.
+        log(f"Auth probe returned HTTP {err.status}; continuing.")
 
     if find_existing_instance(compute):
         log("Instance already exists. Nothing to do.")
@@ -379,11 +461,14 @@ def main():
     except oci.exceptions.ServiceError as err:
         hint = ""
         if err.status in (401, 404):
-            hint = " (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY and policies)"
+            hint = (" (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY, "
+                    "OCI_REGION, and policies)")
         fail(describe_error(err) + hint)
     except oci.exceptions.InvalidConfig as err:
         fields = err.args[0] if err.args and isinstance(err.args[0], dict) else {}
         fail(f"Invalid OCI config, check these secrets: {', '.join(fields) or 'unknown'}")
+    except SystemExit:
+        raise
     except Exception as err:
         fail(f"{type(err).__name__}: {err}")
 
