@@ -5,10 +5,6 @@ Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity,
 then emails you the details. Designed to run from GitHub Actions on a cron, but
 works the same on any Linux box.
 
-REGION: auto-detected. Unless you set OCI_REGION, the script asks Oracle for your
-tenancy's HOME region (the only region where Always Free A1 is available) and
-uses that.
-
 SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
 script never prints OCIDs, IPs, emails or names of your resources. Everything
 it logs goes through redact(), and the sensitive details are sent only by email.
@@ -99,19 +95,12 @@ def parse_shapes(raw):
 
 
 TENANCY = env("OCI_TENANCY_OCID", required=True)
-
-# Optional manual override. If empty, the home region is auto-detected in run().
-REGION_OVERRIDE = env("OCI_REGION")
-# Bootstrap region: only used to ask Oracle which region is your home region.
-BOOTSTRAP_REGIONS = ["us-ashburn-1", "ap-mumbai-1", "eu-frankfurt-1",
-                     "uk-london-1", "ap-sydney-1", "us-phoenix-1"]
-
 OCI_CONFIG = {
     "user": env("OCI_USER_OCID", required=True),
     "tenancy": TENANCY,
     "fingerprint": env("OCI_FINGERPRINT", required=True),
     "key_content": env("OCI_PRIVATE_KEY", required=True),
-    "region": REGION_OVERRIDE or BOOTSTRAP_REGIONS[0],
+    "region": env("OCI_REGION", "ap-mumbai-1"),
 }
 if env("OCI_KEY_PASSPHRASE"):
     OCI_CONFIG["pass_phrase"] = env("OCI_KEY_PASSPHRASE")
@@ -183,37 +172,6 @@ def send_email(subject, body):
         log("Email sent.")
     except Exception as exc:  # never let email failure hide a created instance
         log(f"Email failed: {type(exc).__name__}: {exc}")
-
-
-def detect_home_region():
-    """Ask Oracle for the tenancy's home region (where Always Free A1 lives).
-
-    list_region_subscriptions can be called against any region endpoint, so we
-    try a few well-known ones until one answers.
-    """
-    for bootstrap in BOOTSTRAP_REGIONS:
-        cfg = dict(OCI_CONFIG, region=bootstrap)
-        try:
-            identity = oci.identity.IdentityClient(cfg)
-            subs = identity.list_region_subscriptions(
-                TENANCY, retry_strategy=NO_RETRY
-            ).data
-        except oci.exceptions.ServiceError as err:
-            if err.status in (401, 403):
-                # Bad credentials are bad in every region - stop here.
-                fail(describe_error(err)
-                     + " (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY)")
-            continue
-        except Exception:
-            continue  # network / endpoint problem: try the next bootstrap region
-
-        for sub in subs:
-            if sub.is_home_region:
-                return sub.region_name
-        if subs:
-            return subs[0].region_name
-    fail("Could not auto-detect your region. Set the OCI_REGION secret "
-         "(e.g. ap-mumbai-1) and re-run.")
 
 
 def is_capacity_error(err):
@@ -315,13 +273,6 @@ def wait_until_running(compute, instance_id, timeout=600):
 
 
 def run():
-    # Resolve the region first, then build every client against it.
-    if REGION_OVERRIDE:
-        log(f"Region (from OCI_REGION): {REGION_OVERRIDE}")
-    else:
-        OCI_CONFIG["region"] = detect_home_region()
-        log(f"Region (auto-detected home region): {OCI_CONFIG['region']}")
-
     identity = oci.identity.IdentityClient(OCI_CONFIG)
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
