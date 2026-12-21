@@ -117,7 +117,7 @@ AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
+SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "1:6"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
@@ -130,7 +130,7 @@ OS_VERSION = env("OS_VERSION", "24.04")
 RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
 
-SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
+SMTP_HOST = env("SMTP_HOST", "email.cubexsweatherly.com")
 SMTP_PORT = int(env("SMTP_PORT", "465"))
 SMTP_USER = env("SMTP_USER")
 SMTP_PASS = env("SMTP_PASS")
