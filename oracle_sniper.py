@@ -94,6 +94,19 @@ def parse_shapes(raw):
     return shapes
 
 
+def number(name, default, low, high):
+    """Read a numeric setting, keeping it inside a range that is known to work."""
+    raw = env(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        fail(f"{name} must be a plain number, for example {default}")
+    clamped = min(max(value, low), high)
+    if clamped != value:
+        log(f"{name} is outside {low}-{high}, using {clamped:g}")
+    return clamped
+
+
 TENANCY = env("OCI_TENANCY_OCID", required=True)
 OCI_CONFIG = {
     "user": env("OCI_USER_OCID", required=True),
@@ -116,6 +129,9 @@ IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
+if not SHAPE.startswith("VM."):
+    fail("SHAPE must be a shape name such as VM.Standard.A1.Flex or VM.Standard.E2.1.Micro "
+         "(sizes like 1:6 belong in SHAPE_CONFIGS).")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
 SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "1:6"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
@@ -127,8 +143,10 @@ DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
-RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
+# About one launch per minute gets every second request refused with a 429, so never go below 120.
+RETRY_INTERVAL = number("RETRY_INTERVAL_SECONDS", 120, 120, 3600)
+# How long one run keeps trying. On GitHub it must end before the job's timeout-minutes (75).
+RUN_MINUTES = number("RUN_MINUTES", 55, 1, 60 if IN_GITHUB else 10_000_000)
 
 SMTP_HOST = env("SMTP_HOST", "email.cubexsweatherly.com")
 SMTP_PORT = int(env("SMTP_PORT", "465"))
@@ -153,7 +171,7 @@ def set_github_output(key, value):
 def send_email(subject, body):
     if not (SMTP_USER and SMTP_PASS and EMAIL_TO):
         log("Email not configured (SMTP_USER / SMTP_PASS / EMAIL_TO) - skipping email.")
-        return
+        return False
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = SMTP_USER
@@ -170,8 +188,18 @@ def send_email(subject, body):
                 s.login(SMTP_USER, SMTP_PASS)
                 s.send_message(msg)
         log("Email sent.")
+        return True
     except Exception as exc:  # never let email failure hide a created instance
         log(f"Email failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+NETWORK_ERRORS = (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout)
+TRANSIENT_ERRORS = NETWORK_ERRORS + (oci.exceptions.ServiceError,)
+
+
+def is_transient(err):
+    return err.status in (409, 429) or err.status >= 500
 
 
 def is_capacity_error(err):
@@ -188,15 +216,25 @@ def find_existing_instance(compute):
     return None
 
 
-def pick_availability_domain(identity):
+def pick_availability_domains(identity, compute):
+    """Every availability domain that offers SHAPE (capacity differs between them)."""
     if AVAILABILITY_DOMAIN:
-        return AVAILABILITY_DOMAIN
-    ads = identity.list_availability_domains(compartment_id=TENANCY).data
-    if not ads:
+        return [AVAILABILITY_DOMAIN]
+    names = [ad.name for ad in identity.list_availability_domains(compartment_id=TENANCY).data]
+    if not names:
         fail("No availability domains found - check region / credentials.")
-    mask(ads[0].name)
-    return ads[0].name
-
+    usable = []
+    for name in names:
+        mask(name)
+        shapes = oci.pagination.list_call_get_all_results(
+            compute.list_shapes, compartment_id=COMPARTMENT, availability_domain=name
+        ).data
+        if any(s.shape == SHAPE for s in shapes):
+            usable.append(name)
+    if not usable:
+        fail("This shape is not offered to your account in this region. Check that OCI_REGION "
+             "is your home region.")
+    return usable
 
 def pick_subnet(network):
     if SUBNET_OCID:
@@ -272,31 +310,85 @@ def wait_until_running(compute, instance_id, timeout=600):
 # --------------------------------------------------------------------------- #
 
 
+def finish(compute, network, inst):
+    """Wait for a launched instance and report it. False if Oracle terminated it again."""
+    mask(inst.id)
+    log("Launch accepted! Waiting for RUNNING...")
+    state = wait_until_running(compute, inst.id)
+    if state in ("TERMINATED", "TERMINATING"):
+        log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+        return False
+
+    ip = public_ip_of(compute, network, inst.id)
+    mask(ip)
+    ip_text = ip or "(not assigned yet - check the console)"
+    log(f"SUCCESS: instance is {state}. Details are sent by email, not logged.")
+    set_github_output("done", "true")
+    sent = send_email(
+        "OCI instance created",
+        f"Your Oracle Cloud instance is ready.\n\n"
+        f"Name:      {DISPLAY_NAME}\n"
+        f"Shape:     {SHAPE}\n"
+        f"Region:    {OCI_CONFIG['region']}\n"
+        f"State:     {state}\n"
+        f"Public IP: {ip_text}\n"
+        f"OCID:      {inst.id}\n\n"
+        f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+        f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
+        f"The GitHub workflow will now disable itself.\n",
+    )
+    if not sent:
+        # A failed run makes GitHub notify you, so the new server is not missed.
+        fail("The instance WAS created, but the email could not be sent. "
+             "Look in the OCI console: Compute > Instances.")
+    return True
+
+
 def run():
     identity = oci.identity.IdentityClient(OCI_CONFIG)
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
     if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
+        log("An instance with this name already exists. Look in the OCI console: "
+            "Compute > Instances. Nothing to do.")
         set_github_output("done", "true")
         return
 
-    ad = pick_availability_domain(identity)
+    ads = pick_availability_domains(identity, compute)
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes} | "
+        f"{len(ads)} availability domain(s)")
 
+    # Biggest size first, each size in every availability domain.
+    placements = [(ad, ocpus, mem) for ocpus, mem in SHAPE_CONFIGS for ad in ads]
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
+    unknown_result = False
     while True:
         attempt += 1
         wait = RETRY_INTERVAL
         limit_hits = 0
 
-        for ocpus, mem in SHAPE_CONFIGS:
+        if unknown_result:
+            # The last launch got no clear answer. Never launch again before checking,
+            # or a second (possibly billed) instance could be created.
+            try:
+                inst = find_existing_instance(compute)
+                unknown_result = False
+            except TRANSIENT_ERRORS as err:
+                if isinstance(err, oci.exceptions.ServiceError) and not is_transient(err):
+                    raise
+                log(f"#{attempt} Oracle API still not answering properly")
+                inst = None
+            if inst and finish(compute, network, inst):
+                return
+
+        for ad, ocpus, mem in [] if unknown_result else placements:
             size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+            where = f"{size} in AD-{ad.rsplit('-', 1)[-1]}"
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=COMPARTMENT,
                 availability_domain=ad,
@@ -317,7 +409,7 @@ def run():
                 inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
+                    log(f"#{attempt} {where}: out of capacity")
                     time.sleep(3)
                     continue
                 if err.status == 429:
@@ -326,55 +418,44 @@ def run():
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
+                    log(f"#{attempt} {where}: service limit exceeded")
                     limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
+                    if limit_hits == len(placements):
+                        set_github_output("done", "true")
                         send_email(
                             "OCI sniper stopped: limit exceeded",
                             f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
+                            "You probably already use your free quota on another instance.",
                         )
-                        set_github_output("done", "true")
-                        return
+                        fail("Every size was refused by your account limits, so the sniper "
+                             "stopped. Check Compute > Instances in the OCI console.")
                     continue
+                if is_transient(err):
+                    log(f"#{attempt} {where}: temporary Oracle error ({describe_error(err)})")
+                    unknown_result = True
+                    break
                 raise
+            except NETWORK_ERRORS as err:
+                log(f"#{attempt} {where}: network problem ({type(err).__name__})")
+                unknown_result = True
+                break
 
-            mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
-
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
-            return
+            if finish(compute, network, inst):
+                return
 
         if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+            log(f"No instance this run ({attempt} round(s)). Next scheduled run will retry.")
             return
         time.sleep(wait)
-
 
 def main():
     # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
     try:
+        if env("TEST_EMAIL") == "true":
+            if not send_email("OCI sniper test", "Email works. You will be told here when "
+                              "your Oracle server is created."):
+                fail("Test email could not be sent. Check SMTP_HOST / SMTP_USER / SMTP_PASS.")
+            return
         run()
     except oci.exceptions.ServiceError as err:
         hint = ""
