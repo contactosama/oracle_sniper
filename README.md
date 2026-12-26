@@ -83,7 +83,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 | `SHAPE_CONFIGS` | `1:6` | `OCPU:RAM_GB` sizes, tried in order (Flex shapes only) |
 | `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
 | `DISPLAY_NAME` | `free-arm-server` | instance name |
-| `RUN_MINUTES` | `55` | how long one run keeps retrying (1-60 on GitHub) |
+| `RUN_MINUTES` | `330` | how long one run keeps retrying (1-335 on GitHub); the next scheduled run waits and starts right after |
 | `RETRY_INTERVAL_SECONDS` | `120` | delay between attempts (minimum 120) |
 | `SMTP_HOST`, `SMTP_PORT` | see script, `465` | mail server of the `SMTP_USER` account |
 

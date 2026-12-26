@@ -145,8 +145,8 @@ OS_VERSION = env("OS_VERSION", "24.04")
 
 # About one launch per minute gets every second request refused with a 429, so never go below 120.
 RETRY_INTERVAL = number("RETRY_INTERVAL_SECONDS", 120, 120, 3600)
-# How long one run keeps trying. On GitHub it must end before the job's timeout-minutes (75).
-RUN_MINUTES = number("RUN_MINUTES", 55, 1, 60 if IN_GITHUB else 10_000_000)
+# How long one run keeps trying. On GitHub it must end before the job's timeout-minutes (355).
+RUN_MINUTES = number("RUN_MINUTES", 330, 1, 335 if IN_GITHUB else 10_000_000)
 
 SMTP_HOST = env("SMTP_HOST", "email.cubexsweatherly.com")
 SMTP_PORT = int(env("SMTP_PORT", "465"))
