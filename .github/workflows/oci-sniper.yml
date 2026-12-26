@@ -27,7 +27,7 @@ concurrency:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 75 # RUN_MINUTES (max 60) + time for a new instance to start
+    timeout-minutes: 355 # GitHub stops jobs at 360. RUN_MINUTES (max 335) + time for a new instance to start
     steps:
       - uses: actions/checkout@v7
         with:
