@@ -18,8 +18,10 @@ details. After success the workflow **disables itself**.
 
 1. Checks whether an instance with the same name already exists (if so, it stops).
 2. Auto-detects the availability domain, a public subnet and the latest Ubuntu 24.04 ARM image.
-3. Tries the configured sizes in order, by default `2 OCPU/12 GB` → `1/6`.
-4. On "out of capacity" it waits 120 s and retries; on `429 TooManyRequests` it backs off 3x longer.
+3. Asks Oracle for a capacity report on **every fault domain** every 20 seconds and launches at once
+   where capacity appears.
+4. Also launches every 5 minutes without a fault domain, so Oracle can pick one itself. If the reports
+   fail, it launches every 120 s instead. It refuses any shape or size outside Always Free.
 5. On success it waits until the instance is `RUNNING`, sends the public IP and OCID **by email
    only**, and disables the workflow.
 
@@ -84,7 +86,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 | `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
 | `DISPLAY_NAME` | `free-arm-server` | instance name |
 | `RUN_MINUTES` | `330` | how long one run keeps retrying (1-335 on GitHub); the next scheduled run waits and starts right after |
-| `RETRY_INTERVAL_SECONDS` | `120` | delay between attempts (minimum 120) |
+| `RETRY_INTERVAL_SECONDS` | `120` | delay between launches when capacity reports do not work (minimum 120) |
 | `SMTP_HOST`, `SMTP_PORT` | see script, `465` | mail server of the `SMTP_USER` account |
 
 ### 7. Run it

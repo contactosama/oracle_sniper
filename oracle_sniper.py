@@ -18,6 +18,7 @@ import smtplib
 import sys
 import time
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 import oci
 
@@ -143,8 +144,23 @@ DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-# About one launch per minute gets every second request refused with a 429, so never go below 120.
+# Always Free limits. The script refuses to create anything outside them.
+FREE_SHAPES = ("VM.Standard.A1.Flex", "VM.Standard.E2.1.Micro")
+FREE_A1_OCPUS, FREE_A1_GB, FREE_DISK_GB = 2, 12, 200
+if SHAPE not in FREE_SHAPES:
+    fail(f"SHAPE is not Always Free. Use one of: {', '.join(FREE_SHAPES)}")
+if BOOT_VOLUME_GB > FREE_DISK_GB:
+    fail(f"BOOT_VOLUME_GB is above the Always Free total of {FREE_DISK_GB} GB")
+
+# Capacity reports are cheap, so every fault domain is checked this often (seconds).
+WATCH_INTERVAL = 20
+# Launch requests are strictly rate limited: about one per minute already gets 429s. While the
+# reports work, a routine launch this often is enough and keeps room for an instant one.
+ROUTINE_LAUNCH_INTERVAL = 300
+# Without working reports, launch this often instead. Never go below 120.
 RETRY_INTERVAL = number("RETRY_INTERVAL_SECONDS", 120, 120, 3600)
+# Pause after a 429, or after a launch failed although a report showed free capacity.
+LAUNCH_PAUSE = 60
 # How long one run keeps trying. On GitHub it must end before the job's timeout-minutes (355).
 RUN_MINUTES = number("RUN_MINUTES", 330, 1, 335 if IN_GITHUB else 10_000_000)
 
@@ -176,6 +192,9 @@ def send_email(subject, body):
     msg["Subject"] = subject
     msg["From"] = SMTP_USER
     msg["To"] = EMAIL_TO
+    # Mail without these is often treated as spam.
+    msg["Date"] = formatdate()
+    msg["Message-ID"] = make_msgid(domain=SMTP_USER.rpartition("@")[2] or SMTP_HOST)
     msg.set_content(body)
     try:
         if SMTP_PORT == 465:
@@ -235,6 +254,48 @@ def pick_availability_domains(identity, compute):
         fail("This shape is not offered to your account in this region. Check that OCI_REGION "
              "is your home region.")
     return usable
+
+
+def sizes_within_free_quota(compute):
+    """Drop sizes that would push the account over the free A1 allowance."""
+    if not IS_FLEX:
+        return SHAPE_CONFIGS
+    instances = oci.pagination.list_call_get_all_results(
+        compute.list_instances, compartment_id=COMPARTMENT
+    ).data
+    used = [i.shape_config for i in instances
+            if i.shape == SHAPE and i.lifecycle_state not in ("TERMINATED", "TERMINATING")]
+    ocpus_left = FREE_A1_OCPUS - sum(c.ocpus for c in used)
+    gb_left = FREE_A1_GB - sum(c.memory_in_gbs for c in used)
+    sizes = [(o, m) for o, m in SHAPE_CONFIGS if o <= ocpus_left and m <= gb_left]
+    if not sizes:
+        fail(f"No size in SHAPE_CONFIGS fits the free A1 allowance that is left "
+             f"({ocpus_left:g} OCPU / {gb_left:g} GB).")
+    return sizes
+
+
+def fault_domains_with_capacity(compute, ad, ocpus, mem, fault_domains):
+    """Ask Oracle which fault domains can host this size right now."""
+    models = oci.core.models
+    report = compute.create_compute_capacity_report(
+        models.CreateComputeCapacityReportDetails(
+            compartment_id=TENANCY,  # Oracle requires the root compartment here
+            availability_domain=ad,
+            shape_availabilities=[
+                models.CreateCapacityReportShapeAvailabilityDetails(
+                    instance_shape=SHAPE,
+                    fault_domain=fd,
+                    instance_shape_config=models.CapacityReportInstanceShapeConfig(
+                        ocpus=ocpus, memory_in_gbs=mem
+                    ) if IS_FLEX else None,
+                ) for fd in fault_domains
+            ],
+        ),
+        retry_strategy=NO_RETRY,
+    ).data
+    return [s.fault_domain for s in report.shape_availabilities
+            if s.availability_status == "AVAILABLE"]
+
 
 def pick_subnet(network):
     if SUBNET_OCID:
@@ -344,6 +405,70 @@ def finish(compute, network, inst):
     return True
 
 
+def launch_details(ad, fault_domain, ocpus, mem, subnet_id, image_id):
+    models = oci.core.models
+    return models.LaunchInstanceDetails(
+        compartment_id=COMPARTMENT,
+        availability_domain=ad,
+        fault_domain=fault_domain,  # None = Oracle picks the best one
+        display_name=DISPLAY_NAME,
+        shape=SHAPE,
+        shape_config=models.LaunchInstanceShapeConfigDetails(
+            ocpus=ocpus, memory_in_gbs=mem
+        ) if IS_FLEX else None,
+        source_details=models.InstanceSourceViaImageDetails(
+            image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+        ),
+        create_vnic_details=models.CreateVnicDetails(
+            subnet_id=subnet_id, assign_public_ip=True
+        ),
+        metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+    )
+
+
+def try_launch(compute, targets, subnet_id, image_id):
+    """Try each (ad, fault domain, ocpus, mem). Returns (instance or None, result).
+
+    result: "launched", "full", "rate-limited" or "unknown" (no clear answer from Oracle).
+    """
+    limit_hits = 0
+    for ad, fd, ocpus, mem in targets:
+        size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+        where = f"{size} in AD-{ad.rsplit('-', 1)[-1]}/{fd or 'any fault domain'}"
+        try:
+            details = launch_details(ad, fd, ocpus, mem, subnet_id, image_id)
+            return compute.launch_instance(details, retry_strategy=NO_RETRY).data, "launched"
+        except oci.exceptions.ServiceError as err:
+            if is_capacity_error(err):
+                log(f"Launch {where}: out of capacity")
+                time.sleep(3)
+            elif err.status == 429:
+                log(f"Launch {where}: rate limited (429)")
+                return None, "rate-limited"
+            elif err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                # Quota partly used elsewhere? A smaller size may still fit.
+                log(f"Launch {where}: service limit exceeded")
+                limit_hits += 1
+                if limit_hits == len(targets):
+                    set_github_output("done", "true")
+                    send_email(
+                        "OCI sniper stopped: limit exceeded",
+                        f"Every size was refused with a limit error:\n{err.message}\n\n"
+                        "You probably already use your free quota on another instance.",
+                    )
+                    fail("Every size was refused by your account limits, so the sniper "
+                         "stopped. Check Compute > Instances in the OCI console.")
+            elif is_transient(err):
+                log(f"Launch {where}: temporary Oracle error ({describe_error(err)})")
+                return None, "unknown"
+            else:
+                raise
+        except NETWORK_ERRORS as err:
+            log(f"Launch {where}: network problem ({type(err).__name__})")
+            return None, "unknown"
+    return None, "full"
+
+
 def run():
     identity = oci.identity.IdentityClient(OCI_CONFIG)
     compute = oci.core.ComputeClient(OCI_CONFIG)
@@ -355,98 +480,82 @@ def run():
         set_github_output("done", "true")
         return
 
+    configs = sizes_within_free_quota(compute)
     ads = pick_availability_domains(identity, compute)
+    fault_domains = {
+        ad: [fd.name for fd in identity.list_fault_domains(
+            compartment_id=TENANCY, availability_domain=ad).data]
+        for ad in ads
+    }
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes} | "
-        f"{len(ads)} availability domain(s)")
+    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in configs) if IS_FLEX else "fixed size"
+    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes} | {len(ads)} availability "
+        f"domain(s), {sum(len(f) for f in fault_domains.values())} fault domain(s)")
 
     # Biggest size first, each size in every availability domain.
-    placements = [(ad, ocpus, mem) for ocpus, mem in SHAPE_CONFIGS for ad in ads]
+    placements = [(ad, ocpus, mem) for ocpus, mem in configs for ad in ads]
     deadline = time.time() + RUN_MINUTES * 60
-    attempt = 0
+    checks = 0           # capacity reports since the last routine launch
+    next_routine = 0     # when to launch even if the reports show no capacity
+    launch_after = 0     # no launch before this time
+    watch_after = 0      # no capacity report before this time
     unknown_result = False
-    while True:
-        attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
-
+    while time.time() < deadline:
         if unknown_result:
             # The last launch got no clear answer. Never launch again before checking,
             # or a second (possibly billed) instance could be created.
             try:
                 inst = find_existing_instance(compute)
-                unknown_result = False
             except TRANSIENT_ERRORS as err:
                 if isinstance(err, oci.exceptions.ServiceError) and not is_transient(err):
                     raise
-                log(f"#{attempt} Oracle API still not answering properly")
-                inst = None
+                log("Oracle API still not answering properly")
+                time.sleep(WATCH_INTERVAL)
+                continue
+            unknown_result = False
             if inst and finish(compute, network, inst):
                 return
 
-        for ad, ocpus, mem in [] if unknown_result else placements:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            where = f"{size} in AD-{ad.rsplit('-', 1)[-1]}"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
+        hits = []
+        if time.time() >= watch_after:
             try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {where}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {where}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(placements):
-                        set_github_output("done", "true")
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free quota on another instance.",
-                        )
-                        fail("Every size was refused by your account limits, so the sniper "
-                             "stopped. Check Compute > Instances in the OCI console.")
-                    continue
-                if is_transient(err):
-                    log(f"#{attempt} {where}: temporary Oracle error ({describe_error(err)})")
-                    unknown_result = True
-                    break
-                raise
-            except NETWORK_ERRORS as err:
-                log(f"#{attempt} {where}: network problem ({type(err).__name__})")
-                unknown_result = True
-                break
+                for ad, ocpus, mem in placements:
+                    hits += [(ad, fd, ocpus, mem) for fd in fault_domains_with_capacity(
+                        compute, ad, ocpus, mem, fault_domains[ad])]
+                checks += 1
+            except TRANSIENT_ERRORS as err:
+                # Reports are only a bonus: carry on with routine launches without them.
+                reason = (describe_error(err) if isinstance(err, oci.exceptions.ServiceError)
+                          else type(err).__name__)
+                log(f"Capacity report failed ({reason}), using launches only for now")
+                watch_after = time.time() + RETRY_INTERVAL
+                next_routine = min(next_routine, time.time() + RETRY_INTERVAL)
 
-            if finish(compute, network, inst):
+        now = time.time()
+        if now >= launch_after and (hits or now >= next_routine):
+            anywhere = [(ad, None, ocpus, mem) for ad, ocpus, mem in placements]
+            if hits:
+                ad, fd, ocpus, mem = hits[0]
+                log(f"CAPACITY FOUND in {fd} for {ocpus:g} OCPU/{mem:g} GB - launching now")
+                targets = [hits[0], (ad, None, ocpus, mem)]
+            else:
+                if checks:
+                    log(f"{checks} capacity check(s) since the last launch: all fault domains full")
+                targets = anywhere
+            inst, result = try_launch(compute, targets, subnet_id, image_id)
+            if inst and finish(compute, network, inst):
                 return
+            checks = 0
+            unknown_result = result == "unknown"
+            if hits or result == "rate-limited":
+                launch_after = time.time() + LAUNCH_PAUSE
+            watching = time.time() >= watch_after
+            next_routine = time.time() + (ROUTINE_LAUNCH_INTERVAL if watching else RETRY_INTERVAL)
 
-        if time.time() + wait > deadline:
-            log(f"No instance this run ({attempt} round(s)). Next scheduled run will retry.")
-            return
-        time.sleep(wait)
+        time.sleep(WATCH_INTERVAL)
+
+    log("No instance this run. The next scheduled run continues.")
 
 def main():
     # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
